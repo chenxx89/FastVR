@@ -13,6 +13,7 @@ FPS=30  # Output FPS for a single image or frame directory; video files keep sou
 FFMPEG_PATH=""  # Optional FFmpeg executable; empty uses PATH or imageio-ffmpeg.
 
 NUM_GPUS=1  # Number of local GPUs used to shard independent input samples.
+LOW_MEMORY="auto"  # auto: on below 24 GB total VRAM on this GPU; on/off override.
 UPSCALE=1  # Final output scale relative to the source resolution.
 TARGET_SHORT_EDGE="1024"  # Model-processing short edge; empty uses the final UPSCALE-selected output resolution. 1024 is recommended for speed.
 COLOR_FIX=""  # Optional color correction: "adain", "wavelet", or empty to disable.
@@ -32,6 +33,7 @@ run_rank() {
   local command=(
     python3 -m fastvr.infer
     --ckpt_path "$CKPT_PATH"
+    --low_memory "$LOW_MEMORY"
     --input "$INPUT"
     --output_dir "$OUTPUT"
     --fps "$FPS"

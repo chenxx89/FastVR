@@ -29,6 +29,7 @@
 
 ## 🔥 最新消息
 
+- **2026-10-25：** 新增[低显存推理模式](#低显存低内存推理)，可以在约12G显存的情况下实现1080P的流式推理。
 - **2026-09-29：** [FastVR 论文](https://arxiv.org/abs/2609.36757)正式发布。
 - **2026-09-29：** 训练与推理代码正式发布。
 
@@ -138,6 +139,7 @@ python3 -m fastvr.infer \
 | `--upscale` | 最终输出相对于源尺寸的倍率 |
 | `--target_short_edge` | 模型处理短边，最终尺寸仍由 `--upscale` 决定 |
 | `--streaming` | 开启有界端到端长视频流式处理 |
+| `--low_memory` | `auto`（默认）、`on`、`off`；自动模式在总显存小于 24 GB 时开启优化 |
 | `--save_formats` | 保存 `mp4`、`png` 或两种格式 |
 | `--color_fix` | 可选 `adain` 或 `wavelet` 色彩校正 |
 
@@ -171,6 +173,21 @@ python3 -m fastvr.infer \
 - **`--streaming`：** 通过有界内存和异步 I/O 处理长视频，不改变分辨率和 FPS。
   `scripts/infer.sh` 默认开启，设置 `STREAMING=0` 可关闭。
 - **`--enable_denoise_tiling`：** 通过空间分块降低峰值显存，不改变保存分辨率。
+
+### 低显存、低内存推理
+
+`--low_memory` 默认为 `auto`：总显存小于 **24 GB** 时自动开启，否则关闭。
+也可设为 `on` 或 `off` 手动控制。开启后可降低显存和内存占用，但可能影响推理速度和画质。
+
+```bash
+# 自动选择 / 手动开启 / 手动关闭
+python3 -m fastvr.infer --ckpt_path /path/to/FastVR --input input.mp4 --low_memory auto
+python3 -m fastvr.infer --ckpt_path /path/to/FastVR --input input.mp4 --low_memory on
+python3 -m fastvr.infer --ckpt_path /path/to/FastVR --input input.mp4 --low_memory off
+```
+
+Python API 可通过 `FastVRRuntime(..., low_memory="auto")` 或
+`load_fastvr_pipeline(..., low_memory="auto")` 设置；ComfyUI 在模型加载节点中选择 `low_memory` 模式。
 
 ## 🏋️ 训练
 

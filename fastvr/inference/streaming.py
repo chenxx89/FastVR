@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from fastvr.inference.inputs import (
@@ -29,6 +32,7 @@ from fastvr.inference.utils import (
 )
 from fastvr.inference.output import StreamingPNGWriter, StreamingVideoWriter, png_frames_dir
 from fastvr.inference.pipeline import CAUSAL_SIZES
+from fastvr.inference.memory import inference_memory_context, low_memory_enabled, release_memory
 
 @dataclass(frozen=True)
 class _WriterStop:
@@ -38,33 +42,146 @@ class _WriterStop:
 class FastVRStreamSession:
     """Own all model-side cache state for one streamed video."""
 
-    def __init__(self, pipe, args):
+    def __init__(self, pipe, args, *, reuse_vae_session=False):
         self.pipe = pipe
         self.args = args
-        self._vae_context = None
+        self.reuse_vae_session = reuse_vae_session
+        self._stack = None
 
     def __enter__(self):
-        self.pipe.initialize_fastvr_stream(
-            vsr_target_timestep=self.args.vsr_target_timestep,
-            enable_denoise_tiling=self.args.enable_denoise_tiling,
-            denoise_tile_size=self.args.denoise_tile_size,
-            denoise_tile_stride=self.args.denoise_tile_stride,
-            denoise_tile_batch_size=self.args.denoise_tile_batch_size,
-        )
+        if getattr(self.pipe, "_fastvr_stream_state", None) is not None:
+            raise RuntimeError("FastVR DiT stream is already active")
+        if self.reuse_vae_session:
+            vae = self.pipe.lightweight_vae
+            if (
+                not vae._stream_active
+                or vae._encoder_input_frames != 0
+                or vae._encoder_finalized
+                or vae._condition_cache is not None
+            ):
+                raise RuntimeError("Direct Pipeline inference requires a fresh VAE stream session")
+        self._stack = ExitStack()
         try:
-            self._vae_context = self.pipe.lightweight_vae.stream_session()
-            self._vae_context.__enter__()
+            self._stack.enter_context(inference_memory_context(self.pipe))
+            self._stack.callback(self.pipe.clear_fastvr_stream)
+            self.pipe.initialize_fastvr_stream(
+                vsr_target_timestep=self.args.vsr_target_timestep,
+                enable_denoise_tiling=self.args.enable_denoise_tiling,
+                denoise_tile_size=self.args.denoise_tile_size,
+                denoise_tile_stride=self.args.denoise_tile_stride,
+                denoise_tile_batch_size=self.args.denoise_tile_batch_size,
+            )
+            if not self.reuse_vae_session:
+                self._stack.enter_context(self.pipe.lightweight_vae.stream_session())
         except Exception:
-            self.pipe.clear_fastvr_stream()
+            self._stack.close()
             raise
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        try:
-            if self._vae_context is not None:
-                self._vae_context.__exit__(exc_type, exc_value, traceback)
-        finally:
-            self.pipe.clear_fastvr_stream()
+        return self._stack.__exit__(exc_type, exc_value, traceback)
+
+
+def iter_streaming_outputs(pipe, args, chunks, *, reuse_vae_session=False):
+    """Share causal encode/denoise/decode across tensor and Pipeline entry points.
+
+    Each input is a normalized BCTHW chunk and its final-chunk flag. Callers
+    trim padding and consume decoded chunks before requesting the next one.
+    """
+    first_latents, latent_chunk, _ = CAUSAL_SIZES
+    latent_buffer = None
+    latent_offset = 0
+    device_type = torch.device(pipe.device).type
+    with FastVRStreamSession(pipe, args, reuse_vae_session=reuse_vae_session):
+        for model_video, final_input in chunks:
+            pipe.lightweight_vae.queue_decode_condition(
+                model_video,
+                target_height=model_video.shape[-2],
+                target_width=model_video.shape[-1],
+            )
+            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                encoded = pipe.lightweight_vae.encode_stream(
+                    model_video, final=final_input, device=pipe.device
+                )
+            if encoded is not None:
+                latent_buffer = encoded if latent_buffer is None else torch.cat(
+                    [latent_buffer, encoded], dim=2
+                )
+            while latent_buffer is not None and latent_buffer.shape[2]:
+                expected = first_latents if latent_offset == 0 else latent_chunk
+                if latent_buffer.shape[2] < expected and not final_input:
+                    break
+                take = min(expected, latent_buffer.shape[2])
+                current = latent_buffer[:, :, :take]
+                latent_buffer = latent_buffer[:, :, take:]
+                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                    denoised = pipe.denoise_fastvr_stream_chunk(current)
+                final_decode = final_input and latent_buffer.shape[2] == 0
+                with torch.autocast(device_type=device_type, enabled=False):
+                    decoded = pipe.lightweight_vae.decode_stream(
+                        denoised, final=final_decode
+                    ).float()
+                latent_offset += take
+                yield decoded
+                del current, denoised, decoded
+
+
+def run_pipeline_streaming(pipe, frames, args, progress_bar_cmd):
+    """Stream a direct Pipeline call while preserving its BCTHW/device contract."""
+    if isinstance(frames, torch.Tensor):
+        count, _, height, width = frames.shape
+    else:
+        count = len(frames)
+        width, height = frames[0].size
+    model_height = math.ceil(height / pipe.height_division_factor) * pipe.height_division_factor
+    model_width = math.ceil(width / pipe.width_division_factor) * pipe.width_division_factor
+    first_latents, latent_chunk, _ = CAUSAL_SIZES
+    first_frames, chunk_frames = 4 * first_latents, 4 * latent_chunk
+    starts = [0, *range(first_frames, count, chunk_frames)]
+
+    def prepared_chunks():
+        for chunk_id, start in enumerate(progress_bar_cmd(starts, desc="FastVR streaming chunks")):
+            size = first_frames if chunk_id == 0 else chunk_frames
+            end = min(start + size, count)
+            if isinstance(frames, torch.Tensor):
+                chunk = frames[start:end].to(device=pipe.device, dtype=pipe.torch_dtype)
+                if (model_height, model_width) != (height, width):
+                    chunk = F.pad(chunk, (0, model_width - width, 0, model_height - height), mode="replicate")
+                model_video = chunk.permute(1, 0, 2, 3).unsqueeze(0).mul(2).sub(1)
+            else:
+                chunk = [pad_image_to_size(frame, model_width, model_height) for frame in frames[start:end]]
+                model_video = pipe.preprocess_video(chunk)
+            final = end == count
+            if final:
+                padding = next_4n_plus_1(count) - count
+                if padding:
+                    model_video = torch.cat([
+                        model_video,
+                        model_video[:, :, -1:].expand(-1, -1, padding, -1, -1),
+                    ], dim=2)
+            yield model_video, final
+
+    # The public result remains a complete device tensor. Keep completed chunks
+    # on the host until the stream caches are released, avoiding a GPU concat.
+    output = torch.empty((1, 3, count, height, width), dtype=torch.float32, device="cpu")
+    written = 0
+    chunks = prepared_chunks()
+    decoded_chunks = iter_streaming_outputs(
+        pipe, args, chunks,
+        reuse_vae_session=getattr(pipe.lightweight_vae, "_stream_active", False),
+    )
+    try:
+        with closing(chunks), closing(decoded_chunks):
+            for decoded in decoded_chunks:
+                keep = min(decoded.shape[2], count - written)
+                output[:, :, written:written + keep].copy_(decoded[:, :, :keep, :height, :width])
+                written += keep
+                del decoded
+        if written != count:
+            raise RuntimeError(f"FastVR streaming output frame mismatch: input={count}, output={written}.")
+        return output.to(device=pipe.device)
+    finally:
+        release_memory(pipe)
 
 
 def _next_chunk(iterator):
@@ -74,11 +191,13 @@ def _next_chunk(iterator):
         return None
 
 
-def _frames_to_pinned_video(frames):
+def _frames_to_pinned_video(frames, *, pin_memory=True):
     import numpy as np
 
     array = np.stack([np.asarray(frame, dtype=np.uint8) for frame in frames], axis=0)
     tensor = torch.from_numpy(array).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+    if not pin_memory:
+        return tensor
     try:
         return tensor.pin_memory()
     except RuntimeError:
@@ -89,7 +208,9 @@ def _tensor_to_images(video_tensor):
     from PIL import Image
 
     frames = video_tensor[0].permute(1, 2, 3, 0)
-    frames = frames.add(1.0).mul(127.5).clamp(0, 255).to(torch.uint8).numpy()
+    if frames.dtype != torch.uint8:
+        frames = frames.add(1.0).mul(127.5).clamp(0, 255).to(torch.uint8)
+    frames = frames.numpy()
     return [Image.fromarray(frame) for frame in frames]
 
 
@@ -99,6 +220,7 @@ def run_streaming_inference(pipe, input_path, output_path, args, fps=None, png_d
         raise RuntimeError(
             "Color correction is enabled but no color corrector is configured."
         )
+    low_ram = low_memory_enabled(pipe)
     info = probe_input(input_path, fallback_fps=fps)
     output_fps = normalize_fps(fps, default=info.fps)
     plan = build_resolution_plan(
@@ -117,9 +239,10 @@ def run_streaming_inference(pipe, input_path, output_path, args, fps=None, png_d
     first_latents, latent_chunk, _ = CAUSAL_SIZES
     first_input_frames = 4 * first_latents
     input_chunk_frames = 4 * latent_chunk
-    print(
-        f"[FastVR] Streaming enabled, input and output I/O run asynchronously"
-    )
+    print("[FastVR] Streaming enabled; " + (
+        "compact CPU buffers, synchronous GPU transfers, writer queue=1"
+        if low_ram else "asynchronous input/output and GPU transfers"
+    ))
 
     audio_source = audio_source_path(input_path, VIDEO_EXTS)
     video_writer = (
@@ -162,14 +285,14 @@ def run_streaming_inference(pipe, input_path, output_path, args, fps=None, png_d
                     for frame in model_frames
                 ]
             yield (
-                _frames_to_pinned_video(model_frames),
+                _frames_to_pinned_video(model_frames, pin_memory=not low_ram),
                 processed if args.color_fix else None,
                 source_names,
                 len(source_frames),
                 is_last,
             )
 
-    write_queue = queue.Queue(maxsize=2)
+    write_queue = queue.Queue(maxsize=1 if low_ram else 2)
     writer_errors = []
 
     def writer_worker():
@@ -192,6 +315,9 @@ def run_streaming_inference(pipe, input_path, output_path, args, fps=None, png_d
                     if png_writer is not None:
                         png_writer.append(frames, names=names)
                 except Exception as error:
+                    import traceback
+                    print(f"[FastVR] Writer error: {type(error).__name__}: {error!r}", flush=True)
+                    traceback.print_exc()
                     writer_errors.append(error)
         finally:
             try:
@@ -223,8 +349,8 @@ def run_streaming_inference(pipe, input_path, output_path, args, fps=None, png_d
         dynamic_ncols=True,
     )
     reader = iter(prepared_chunks())
-    h2d_stream = torch.cuda.Stream(device=pipe.device) if torch.cuda.is_available() else None
-    d2h_stream = torch.cuda.Stream(device=pipe.device) if torch.cuda.is_available() else None
+    h2d_stream = torch.cuda.Stream(device=pipe.device) if torch.cuda.is_available() and not low_ram else None
+    d2h_stream = torch.cuda.Stream(device=pipe.device) if torch.cuda.is_available() and not low_ram else None
 
     try:
         with FastVRStreamSession(pipe, args), ThreadPoolExecutor(
@@ -344,7 +470,12 @@ def run_streaming_inference(pipe, input_path, output_path, args, fps=None, png_d
                         target_width=output_width,
                     )
 
-                    if d2h_stream is not None and decoded.device.type == "cuda":
+                    if low_ram:
+                        # Transfer compact RGB bytes; avoid several float32 host copies.
+                        decoded.add_(1.0).mul_(127.5).clamp_(0, 255)
+                        cpu_tensor = decoded.to(torch.uint8).cpu()
+                        ready_event = None
+                    elif d2h_stream is not None and decoded.device.type == "cuda":
                         d2h_stream.wait_stream(torch.cuda.current_stream(decoded.device))
                         cpu_tensor = torch.empty_like(
                             decoded, device="cpu", pin_memory=True

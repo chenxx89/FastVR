@@ -7,9 +7,25 @@ import math
 import os
 
 
+class _MemoryDefaultAction(argparse.Action):
+    """Remember explicit overrides while keeping legacy parsed default values."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        omitted = set(namespace._memory_default_options)
+        omitted.discard(self.dest)
+        namespace._memory_default_options = omitted
+
+
 def parse_args(argv=None):
     """Parse and validate every public inference option in one place."""
     parser = argparse.ArgumentParser(description="FastVR video enhancement inference")
+    parser.set_defaults(
+        _memory_default_options={
+            "denoise_tile_size", "denoise_tile_stride", "denoise_tile_batch_size",
+            "png_workers", "png_max_pending",
+        }
+    )
 
     # Model
     parser.add_argument(
@@ -18,6 +34,16 @@ def parse_args(argv=None):
         help=(
             "Checkpoint directory containing dit-00001-of-00002.safetensors, "
             "dit-00002-of-00002.safetensors, and vae.safetensors."
+        ),
+    )
+    parser.add_argument(
+        "--low_memory",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help=(
+            "Memory optimizations: auto enables below 24 GB total VRAM on the "
+            "selected GPU; on/off force the mode. Enabled mode uses INT8 block "
+            "weights with BF16 compute, streaming, tiling and bounded VAE memory."
         ),
     )
 
@@ -73,8 +99,8 @@ def parse_args(argv=None):
         help="Use source frame names or sequential indices for PNG output.",
     )
     parser.add_argument("--png_dir_suffix", default="_frames")
-    parser.add_argument("--png_workers", type=int, default=8)
-    parser.add_argument("--png_max_pending", type=int, default=64)
+    parser.add_argument("--png_workers", type=int, default=8, action=_MemoryDefaultAction)
+    parser.add_argument("--png_max_pending", type=int, default=64, action=_MemoryDefaultAction)
 
     # Single-step inference
     parser.add_argument(
@@ -88,9 +114,9 @@ def parse_args(argv=None):
         action="store_true",
         help="Enable spatial latent denoise tiling.",
     )
-    parser.add_argument("--denoise_tile_size", type=int, default=64)
-    parser.add_argument("--denoise_tile_stride", type=int, default=52)
-    parser.add_argument("--denoise_tile_batch_size", type=int, default=1)
+    parser.add_argument("--denoise_tile_size", type=int, default=64, action=_MemoryDefaultAction)
+    parser.add_argument("--denoise_tile_stride", type=int, default=52, action=_MemoryDefaultAction)
+    parser.add_argument("--denoise_tile_batch_size", type=int, default=1, action=_MemoryDefaultAction)
 
     # Post-processing
     parser.add_argument(
@@ -122,6 +148,11 @@ def parse_args(argv=None):
         parser.error(f"--save_formats must be a subset of mp4,png (got {args.save_formats!r})")
     if args.png_workers < 1 or args.png_max_pending < 1:
         parser.error("--png_workers and --png_max_pending must be >= 1")
+    if min(args.denoise_tile_size, args.denoise_tile_stride, args.denoise_tile_batch_size) < 1:
+        parser.error("denoise tile size, stride and batch size must be >= 1")
+    tile_defaults = args._memory_default_options & {"denoise_tile_size", "denoise_tile_stride"}
+    if args.denoise_tile_stride > args.denoise_tile_size and not tile_defaults:
+        parser.error("--denoise_tile_stride must not exceed --denoise_tile_size")
 
     return args
 

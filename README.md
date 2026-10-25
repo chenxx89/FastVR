@@ -31,6 +31,7 @@
 
 ## 🔥 News
 
+- **2026-10-25:** Added [low-memory inference](#low-memory-inference), enabling 1080P streaming inference with approximately 12 GB of VRAM.
 - **2026-09-29:** The [FastVR paper](https://arxiv.org/abs/2609.36757) is released.
 - **2026-09-29:** Training and inference code are released.
 
@@ -143,6 +144,7 @@ Common inference options are listed below.
 | `--upscale` | Final output scale relative to the source dimensions |
 | `--target_short_edge` | Model-processing short edge; final dimensions still follow `--upscale` |
 | `--streaming` | Enable bounded end-to-end long-video streaming |
+| `--low_memory` | `auto` (default), `on`, or `off`; auto enables optimizations below 24 GB total VRAM |
 | `--save_formats` | Save `mp4`, `png`, or both |
 | `--color_fix` | Optionally apply `adain` or `wavelet` color correction |
 
@@ -179,6 +181,23 @@ Common inference options are listed below.
   `scripts/infer.sh`; set `STREAMING=0` to disable it.
 - **`--enable_denoise_tiling`:** reduces peak GPU memory through spatial tiling,
   without changing the saved resolution.
+
+### Low-memory inference
+
+`--low_memory` defaults to `auto`: enabled below **24 GB** total VRAM and disabled
+otherwise. Use `on` or `off` to override. This mode reduces GPU and system memory
+usage, but may affect inference speed and restoration quality.
+
+```bash
+# Automatic selection / manually enable / manually disable
+python3 -m fastvr.infer --ckpt_path /path/to/FastVR --input input.mp4 --low_memory auto
+python3 -m fastvr.infer --ckpt_path /path/to/FastVR --input input.mp4 --low_memory on
+python3 -m fastvr.infer --ckpt_path /path/to/FastVR --input input.mp4 --low_memory off
+```
+
+For Python, use `FastVRRuntime(..., low_memory="auto")` or
+`load_fastvr_pipeline(..., low_memory="auto")`. In ComfyUI, select the `low_memory`
+mode in the model loader node.
 
 ## 🏋️ Training
 

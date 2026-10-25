@@ -45,6 +45,10 @@ FastVR Model Loader ───────> FastVR Video Enhancer
 ```
 
 - FastVR processes frames only; it does not alter FPS or encode the output video.
+- The model loader's `low_memory` defaults to `auto`: enabled below 24 GB total
+  VRAM and disabled otherwise. Use `on` or `off` to override. This mode reduces
+  GPU and system memory usage, but may affect inference speed and restoration
+  quality. Reload the model after changing the mode.
 - Pass audio directly from the video loader to the video-combine node.
 - `upscale` controls the final output size.
 - `target_short_edge` controls model processing resolution; set it to `0` to process at the final output resolution selected by `upscale`. The default `1024` is recommended for speed.

@@ -5,6 +5,7 @@ import io
 import itertools
 import os
 import math
+from types import SimpleNamespace
 from typing import Optional, Union
 
 import torch
@@ -18,6 +19,7 @@ from diffsynth.diffusion import FlowMatchScheduler
 from diffsynth.diffusion.base_pipeline import BasePipeline, PipelineUnit
 from diffsynth.models.wan_video_vae import WanVideoVAE
 
+from fastvr.inference.memory import effective_options, low_memory_enabled, with_inference_memory
 from fastvr.models.checkpoint import dit_checkpoint_paths
 from fastvr.models.wan_video_dit import (
     WanModel,
@@ -638,14 +640,15 @@ class FastVRPipeline(BasePipeline):
         return output
 
     @torch.no_grad()
+    @with_inference_memory
     def __call__(
         self,
         lq_frames: Union[list[Image.Image], torch.Tensor],
         *,
         vsr_target_timestep: float = 399.0,
         enable_denoise_tiling: bool = True,
-        denoise_tile_size: int = 64,
-        denoise_tile_stride: int = 32,
+        denoise_tile_size: Optional[int] = None,
+        denoise_tile_stride: Optional[int] = None,
         denoise_tile_batch_size: int = 1,
         progress_bar_cmd=tqdm,
     ) -> torch.Tensor:
@@ -669,6 +672,21 @@ class FastVRPipeline(BasePipeline):
             num_frames = len(lq_frames)
         if self.lightweight_vae is None:
             raise RuntimeError("FastVR inference requires pipe.lightweight_vae.")
+        if low_memory_enabled(self):
+            from fastvr.inference.streaming import run_pipeline_streaming
+
+            options = effective_options(SimpleNamespace(
+                vsr_target_timestep=vsr_target_timestep,
+                enable_denoise_tiling=enable_denoise_tiling,
+                denoise_tile_size=denoise_tile_size,
+                denoise_tile_stride=denoise_tile_stride,
+                denoise_tile_batch_size=denoise_tile_batch_size,
+            ), self.memory_policy)
+            return run_pipeline_streaming(self, lq_frames, options, progress_bar_cmd)
+
+        # Keep the direct Pipeline call's original off-mode defaults.
+        denoise_tile_size = 64 if denoise_tile_size is None else denoise_tile_size
+        denoise_tile_stride = 32 if denoise_tile_stride is None else denoise_tile_stride
         first_chunk_size, chunk_size, window_size = CAUSAL_SIZES
 
         # Match the training timestep and construct the equivalent single step.
@@ -974,22 +992,48 @@ def resolve_inference_device(device=None) -> torch.device:
 
 
 def build_pipeline(args, *, device=None):
-    """Load both FastVR DiT shards together as one model through DiffSynth."""
-    device = resolve_inference_device(device)
-    dit_path = dit_checkpoint_paths(args.ckpt_path)
-    pipe = FastVRPipeline.from_pretrained(
-        torch_dtype=torch.bfloat16,
-        device=device,
-        model_configs=[_LocalModelConfig(path=dit_path)],
-    )
+    """Choose the memory policy before loading either multi-GB DiT shard."""
+    from fastvr.inference.memory import resolve_memory_policy, log_memory_policy
 
-    # Keep DiT in its native dtype (bfloat16 from checkpoint). Training uses
-    # accelerate's autocast to handle the float32 output of sinusoidal_embedding_1d
-    # being fed into bfloat16 model weights. Inference uses torch.autocast too.
-    pipe.dit = pipe.dit.to(device=pipe.device)
+    device = resolve_inference_device(device)
+    policy = resolve_memory_policy(getattr(args, "low_memory", "auto"), device=device)
+    device = policy.device
+    log_memory_policy(policy)
+    dit_path = dit_checkpoint_paths(args.ckpt_path)
+    if policy.enabled:
+        from fastvr.inference.low_memory import load_low_memory_dit
+
+        pipe = FastVRPipeline(device=device, torch_dtype=torch.bfloat16)
+        pipe.dit = load_low_memory_dit(dit_path, device=device)
+        pipe.vram_management_enabled = False
+    else:
+        pipe = FastVRPipeline.from_pretrained(
+            torch_dtype=torch.bfloat16,
+            device=device,
+            model_configs=[_LocalModelConfig(path=dit_path)],
+        )
+
+        # Keep native BF16 storage. Inference autocast handles the float32 time
+        # embedding input, as it does in training.
+        pipe.dit = pipe.dit.to(device=pipe.device)
 
     # LightweightVAE compresses spatially by 16x and the DiT patchifies by 2x.
     pipe.height_division_factor = 32
     pipe.width_division_factor = 32
+    pipe.memory_policy = policy
 
     return pipe
+
+
+def load_inference_vae(pipe, checkpoint_path):
+    """Load the shared inference VAE, applying only this pipeline's policy."""
+    from fastvr.models import LightweightVAE
+    from fastvr.inference.memory import low_memory_enabled
+
+    vae = LightweightVAE(checkpoint_path=checkpoint_path).to(pipe.device)
+    if low_memory_enabled(pipe):
+        from fastvr.inference.low_memory import configure_vae_memory
+
+        configure_vae_memory(vae, enabled=True)
+    pipe.lightweight_vae = vae
+    return vae

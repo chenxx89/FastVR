@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Callable
 
@@ -12,19 +13,25 @@ import torch
 import torch.nn.functional as F
 
 from fastvr.inference.color_fix import TorchColorCorrector
+from fastvr.inference.memory import (
+    effective_options,
+    release_memory,
+    validate_low_memory,
+    with_inference_memory,
+)
 from fastvr.inference.pipeline import (
     CAUSAL_SIZES,
     build_pipeline,
+    load_inference_vae,
     load_prompt_embedding,
 )
-from fastvr.inference.streaming import FastVRStreamSession
+from fastvr.inference.streaming import iter_streaming_outputs
 from fastvr.inference.utils import (
     build_resolution_plan,
     crop_video_tensor_spatial,
     resize_video_tensor_spatial,
     validate_video_tensor_shape,
 )
-from fastvr.models import LightweightVAE
 from fastvr.models.download import EMPTY_PROMPT_PATH, ensure_fastvr_checkpoint
 
 
@@ -41,8 +48,9 @@ class FastVRInferenceConfig:
     enable_denoise_tiling: bool = True
     color_fix: str | None = None
     vsr_target_timestep: float = 399.0
-    denoise_tile_size: int = 64
-    denoise_tile_stride: int = 52
+    # None selects the loaded model's defaults: 64/52 off, 32/28 on.
+    denoise_tile_size: int | None = None
+    denoise_tile_stride: int | None = None
     denoise_tile_batch_size: int = 1
 
     def __post_init__(self):
@@ -52,20 +60,28 @@ class FastVRInferenceConfig:
             raise ValueError("target_short_edge must be positive or None")
         if self.color_fix not in (None, "", "adain", "wavelet"):
             raise ValueError("color_fix must be None, 'adain', or 'wavelet'")
-        if self.denoise_tile_size <= 0 or self.denoise_tile_stride <= 0:
-            raise ValueError("denoise tile size and stride must be positive")
+        for value in (self.denoise_tile_size, self.denoise_tile_stride):
+            if value is not None and value <= 0:
+                raise ValueError("denoise tile size and stride must be positive")
+        if (
+            self.denoise_tile_size is not None
+            and self.denoise_tile_stride is not None
+            and self.denoise_tile_stride > self.denoise_tile_size
+        ):
+            raise ValueError("denoise tile stride must not exceed size")
         if self.denoise_tile_batch_size <= 0:
             raise ValueError("denoise_tile_batch_size must be positive")
 
 
-def load_fastvr_pipeline(checkpoint_dir: str, *, device=None):
+def load_fastvr_pipeline(checkpoint_dir: str, *, device=None, low_memory: str = "auto"):
     """Load the complete inference pipeline from one FastVR checkpoint directory."""
 
+    validate_low_memory(low_memory)
     checkpoint_dir = ensure_fastvr_checkpoint(checkpoint_dir)
-    pipe = build_pipeline(SimpleNamespace(ckpt_path=checkpoint_dir), device=device)
-    pipe.lightweight_vae = LightweightVAE(
-        checkpoint_path=os.path.join(checkpoint_dir, "vae.safetensors")
-    ).to(pipe.device)
+    pipe = build_pipeline(
+        SimpleNamespace(ckpt_path=checkpoint_dir, low_memory=low_memory), device=device
+    )
+    load_inference_vae(pipe, os.path.join(checkpoint_dir, "vae.safetensors"))
     pipe.set_prompt_embedding(load_prompt_embedding(str(EMPTY_PROMPT_PATH)))
     return pipe
 
@@ -73,9 +89,10 @@ def load_fastvr_pipeline(checkpoint_dir: str, *, device=None):
 class FastVRRuntime:
     """Lazily loaded, serialized FastVR runtime suitable for graph-node reuse."""
 
-    def __init__(self, checkpoint_dir: str, *, device=None):
+    def __init__(self, checkpoint_dir: str, *, device=None, low_memory: str = "auto"):
         self.checkpoint_dir = os.path.abspath(os.path.expanduser(checkpoint_dir))
         self.device = device
+        self._low_memory = validate_low_memory(low_memory)
         self._pipe = None
         self._lock = threading.RLock()
 
@@ -84,9 +101,14 @@ class FastVRRuntime:
         with self._lock:
             if self._pipe is None:
                 self._pipe = load_fastvr_pipeline(
-                    self.checkpoint_dir, device=self.device
+                    self.checkpoint_dir, device=self.device, low_memory=self._low_memory
                 )
             return self._pipe
+
+    @property
+    def low_memory(self) -> str:
+        """Loading policy; construct a new runtime to change weight storage."""
+        return self._low_memory
 
     def enhance(
         self,
@@ -107,9 +129,16 @@ class FastVRRuntime:
 
     def unload(self) -> None:
         with self._lock:
+            pipe = self._pipe
             if self._pipe is not None:
                 self._pipe.clear_fastvr_stream()
             self._pipe = None
+            # Do not retain this runtime's model while releasing its allocator cache.
+            if pipe is not None:
+                policy = getattr(pipe, "memory_policy", None)
+                del pipe
+                if policy is not None and policy.enabled:
+                    release_memory(SimpleNamespace(memory_policy=policy))
 
 
 def _validate_thwc(frames: torch.Tensor) -> torch.Tensor:
@@ -273,7 +302,6 @@ def _enhance_streaming(pipe, frames, config, progress_callback):
     first_frames = 4 * first_latents
     chunk_frames = 4 * latent_chunk
     outputs = []
-    latent_buffer = None
     reference_buffer = processed
     written = 0
 
@@ -288,9 +316,7 @@ def _enhance_streaming(pipe, frames, config, progress_callback):
     if input_count > first_frames:
         starts.extend(range(first_frames, input_count, chunk_frames))
 
-    if progress_callback:
-        progress_callback(0, input_count)
-    with FastVRStreamSession(pipe, stream_args):
+    def prepared_chunks():
         for chunk_id, start in enumerate(starts):
             size = first_frames if chunk_id == 0 else chunk_frames
             end = min(start + size, input_count)
@@ -303,60 +329,37 @@ def _enhance_streaming(pipe, frames, config, progress_callback):
                     chunk = torch.cat(
                         [chunk, chunk[-1:].expand(padding, -1, -1, -1)], dim=0
                     )
-            model_video = _normalized_bcthw(
+            yield _normalized_bcthw(
                 chunk, device=pipe.device, dtype=pipe.torch_dtype
-            )
-            pipe.lightweight_vae.queue_decode_condition(
-                model_video,
-                target_height=plan.model_height,
-                target_width=plan.model_width,
-            )
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                encoded = pipe.lightweight_vae.encode_stream(
-                    model_video, final=final_input, device=pipe.device
-                )
-            if encoded is not None:
-                latent_buffer = (
-                    encoded
-                    if latent_buffer is None
-                    else torch.cat([latent_buffer, encoded], dim=2)
-                )
+            ), final_input
 
-            while latent_buffer is not None and latent_buffer.shape[2]:
-                expected = first_latents if written == 0 else latent_chunk
-                if latent_buffer.shape[2] < expected and not final_input:
-                    break
-                take = min(expected, latent_buffer.shape[2])
-                current = latent_buffer[:, :, :take]
-                latent_buffer = latent_buffer[:, :, take:]
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    denoised = pipe.denoise_fastvr_stream_chunk(current)
-                final_decode = final_input and latent_buffer.shape[2] == 0
-                with torch.autocast(device_type="cuda", enabled=False):
-                    decoded = pipe.lightweight_vae.decode_stream(
-                        denoised, final=final_decode
-                    ).float()
-
-                keep = min(decoded.shape[2], input_count - written)
-                if keep == 0:
-                    continue
-                decoded = crop_video_tensor_spatial(
-                    decoded[:, :, :keep],
-                    plan.processing_height,
-                    plan.processing_width,
-                )
-                reference = reference_buffer[:keep]
-                reference_buffer = reference_buffer[keep:]
-                decoded = _apply_color_fix(
-                    pipe, decoded, reference, config.color_fix
-                )
-                decoded = resize_video_tensor_spatial(
-                    decoded, plan.output_height, plan.output_width
-                )
-                outputs.append(_output_thwc(decoded))
-                written += keep
-                if progress_callback:
-                    progress_callback(written, input_count)
+    if progress_callback:
+        progress_callback(0, input_count)
+    chunks = prepared_chunks()
+    decoded_chunks = iter_streaming_outputs(pipe, stream_args, chunks)
+    with closing(chunks), closing(decoded_chunks):
+        for decoded in decoded_chunks:
+            keep = min(decoded.shape[2], input_count - written)
+            if keep == 0:
+                continue
+            decoded = crop_video_tensor_spatial(
+                decoded[:, :, :keep],
+                plan.processing_height,
+                plan.processing_width,
+            )
+            reference = reference_buffer[:keep]
+            reference_buffer = reference_buffer[keep:]
+            decoded = _apply_color_fix(
+                pipe, decoded, reference, config.color_fix
+            )
+            decoded = resize_video_tensor_spatial(
+                decoded, plan.output_height, plan.output_width
+            )
+            outputs.append(_output_thwc(decoded))
+            written += keep
+            del decoded
+            if progress_callback:
+                progress_callback(written, input_count)
 
     if written != input_count:
         raise RuntimeError(
@@ -366,6 +369,7 @@ def _enhance_streaming(pipe, frames, config, progress_callback):
 
 
 @torch.no_grad()
+@with_inference_memory
 def enhance_video_tensor(
     pipe,
     frames: torch.Tensor,
@@ -376,12 +380,25 @@ def enhance_video_tensor(
     """Enhance a Comfy-style THWC tensor and return a CPU THWC tensor in [0, 1]."""
 
     config = config or FastVRInferenceConfig()
+    policy = getattr(pipe, "memory_policy", None)
+    resolved = effective_options(config, policy)
+    config = replace(
+        config,
+        streaming=resolved.streaming,
+        enable_denoise_tiling=resolved.enable_denoise_tiling,
+        denoise_tile_size=resolved.denoise_tile_size,
+        denoise_tile_stride=resolved.denoise_tile_stride,
+        denoise_tile_batch_size=resolved.denoise_tile_batch_size,
+    )
     frames = _input_tchw(frames)
     if pipe.lightweight_vae is None:
         raise RuntimeError("FastVR inference requires pipe.lightweight_vae.")
-    if config.streaming:
-        return _enhance_streaming(pipe, frames, config, progress_callback)
-    return _enhance_full(pipe, frames, config, progress_callback)
+    try:
+        if config.streaming:
+            return _enhance_streaming(pipe, frames, config, progress_callback)
+        return _enhance_full(pipe, frames, config, progress_callback)
+    finally:
+        release_memory(pipe)
 
 
 __all__ = [

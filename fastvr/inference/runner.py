@@ -29,8 +29,10 @@ from fastvr.inference.utils import (
     resize_video_tensor_spatial,
     validate_video_tensor_shape,
 )
-from fastvr.inference.pipeline import build_pipeline, load_prompt_embedding
-from fastvr.models import LightweightVAE
+from fastvr.inference.pipeline import build_pipeline, load_inference_vae, load_prompt_embedding
+from fastvr.inference.memory import (
+    effective_options, low_memory_enabled, release_memory, with_inference_memory,
+)
 from fastvr.inference.output import (
     AsyncFrameWriter,
     output_video_path,
@@ -42,6 +44,7 @@ from fastvr.inference.output import (
 # Inference
 # ============================================================
 
+@with_inference_memory
 def run_single_inference(
     pipe,
     input_path,
@@ -51,6 +54,9 @@ def run_single_inference(
     frame_writer = None,
     png_dir_name: str = None,
 ):
+    policy = getattr(pipe, "memory_policy", None)
+    if policy is not None:
+        args = effective_options(args, policy)
     if args.streaming:
         from fastvr.inference.streaming import run_streaming_inference
 
@@ -331,12 +337,17 @@ def run(args):
 
     # Fixed embeddings make tokenizer and text encoder unnecessary.
     pipe = build_pipeline(args)
+    args = effective_options(args, pipe.memory_policy)
+    if low_memory_enabled(pipe):
+        print(
+            f"[FastVR] Effective low-memory settings: streaming=True, "
+            f"denoise tiles={args.denoise_tile_size}/{args.denoise_tile_stride}, "
+            f"tile batch={args.denoise_tile_batch_size}, "
+            f"PNG workers/pending={args.png_workers}/{args.png_max_pending}"
+        )
 
     vae_checkpoint = os.path.join(checkpoint_dir, "vae.safetensors")
-    lightweight_vae = LightweightVAE(
-        checkpoint_path=vae_checkpoint,
-    ).to(pipe.device)
-    pipe.lightweight_vae = lightweight_vae
+    load_inference_vae(pipe, vae_checkpoint)
 
     pipe.set_prompt_embedding(prompt_embedding)
 
@@ -428,6 +439,8 @@ def run(args):
             import traceback
             traceback.print_exc()
             continue
+        finally:
+            release_memory(pipe)
 
     # The last samples' frames are still in the writer queue; drain before the
     # summary so a failed write is reported instead of silently lost.

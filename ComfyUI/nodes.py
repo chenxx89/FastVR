@@ -65,7 +65,10 @@ class FastVRModelLoader:
         return {
             "required": {
                 "checkpoint": (_checkpoint_choices(),),
-            }
+            },
+            "optional": {
+                "low_memory": (["auto", "on", "off"], {"default": "auto"}),
+            },
         }
 
     RETURN_TYPES = (MODEL_TYPE,)
@@ -73,14 +76,14 @@ class FastVRModelLoader:
     FUNCTION = "load_model"
     CATEGORY = "FastVR"
 
-    def load_model(self, checkpoint: str):
+    def load_model(self, checkpoint: str, low_memory: str = "auto"):
         checkpoint_dir = ensure_fastvr_checkpoint(_checkpoint_path(checkpoint))
         device = model_management.get_torch_device()
         if torch.device(device).type != "cuda":
             raise RuntimeError(
                 f"FastVR requires an NVIDIA CUDA device; ComfyUI selected {device}."
             )
-        return (FastVRRuntime(checkpoint_dir, device=device),)
+        return (FastVRRuntime(checkpoint_dir, device=device, low_memory=low_memory),)
 
 
 class FastVRVideoEnhancer:
